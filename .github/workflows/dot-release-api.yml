@@ -52,7 +52,8 @@ jobs:
       github.actor_id == '26666942' &&
       github.event.issue.user.id == 26666942 &&
       (github.event.issue.title == 'Dot release preview' ||
-      github.event.issue.title == 'Dot release apply')
+      github.event.issue.title == 'Dot release apply' ||
+      github.event.issue.title == 'Dot release lookup')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     concurrency:
@@ -82,37 +83,42 @@ jobs:
           def stop(message):
               raise SystemExit(message)
 
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, *args, **kwargs):
-                  return None
-
-          opener = urllib.request.build_opener(NoRedirect)
+          import subprocess
+          import tempfile
 
           def request(method, path='', query=None, data=None):
               url = BASE + path
               if query:
                   url += '?' + urllib.parse.urlencode(query)
-              headers = {
-                  'CF-Access-Client-Id': os.environ['CF_ACCESS_CLIENT_ID'],
-                  'CF-Access-Client-Secret': os.environ['CF_ACCESS_CLIENT_SECRET'],
-                  'Accept': 'application/json'
-              }
-              encoded = None
-              if data is not None:
-                  headers['Content-Type'] = 'application/json'
-                  encoded = json.dumps(data, ensure_ascii=False).encode()
-              try:
-                  req = urllib.request.Request(url, headers=headers, data=encoded, method=method)
-                  with opener.open(req, timeout=30) as response:
-                      status = response.status
-                      body = json.load(response)
-              except urllib.error.HTTPError as e:
-                  stop(f'API {method} failed: HTTP {e.code}. No automatic retry.')
-              except Exception:
-                  stop(f'API {method} connection or response failed. Verify state before retrying.')
-              if status != (201 if method == 'POST' else 200):
-                  stop(f'Unexpected API {method} HTTP status: {status}')
-              return body
+              with tempfile.TemporaryDirectory() as tmp:
+                  response_path = os.path.join(tmp, 'response.json')
+                  args = [
+                      'curl', '--silent', '--show-error', '--max-time', '30',
+                      '--output', response_path, '--write-out', '%{http_code}',
+                      '--request', method,
+                      '--header', 'CF-Access-Client-Id: ' + os.environ['CF_ACCESS_CLIENT_ID'],
+                      '--header', 'CF-Access-Client-Secret: ' + os.environ['CF_ACCESS_CLIENT_SECRET'],
+                      '--header', 'Accept: application/json'
+                  ]
+                  encoded = None
+                  if data is not None:
+                      args += ['--header', 'Content-Type: application/json', '--data-binary', '@-']
+                      encoded = json.dumps(data, ensure_ascii=False).encode()
+                  args.append(url)
+                  try:
+                      result = subprocess.run(args, input=encoded, capture_output=True, timeout=35)
+                      status = result.stdout.decode().strip()
+                  except Exception:
+                      stop(f'API {method} connection failed. Verify state before retrying.')
+                  if result.returncode != 0:
+                      stop(f'API {method} transfer failed. Verify state before retrying.')
+                  if status != ('201' if method == 'POST' else '200'):
+                      stop(f'API {method} failed: HTTP {status}. No automatic retry.')
+                  try:
+                      with open(response_path, encoding='utf-8') as response:
+                          return json.load(response)
+                  except Exception:
+                      stop(f'API {method} response invalid. Verify state before retrying.')
 
           def validate(value):
               if not isinstance(value, dict) or set(value) != FIELDS:
@@ -168,7 +174,8 @@ jobs:
           if issue.get('user', {}).get('id') != 26666942 or event.get('sender', {}).get('id') != 26666942:
               stop('Unauthorized issue author.')
           preview = issue.get('title') == 'Dot release preview'
-          if not preview and issue.get('title') != 'Dot release apply':
+          lookup = issue.get('title') == 'Dot release lookup'
+          if not preview and not lookup and issue.get('title') != 'Dot release apply':
               stop('Unexpected issue title.')
           raw = issue.get('body', '')
           if not isinstance(raw, str) or len(raw) > 8192:
@@ -179,6 +186,17 @@ jobs:
               stop('Issue body must be JSON.')
           if not isinstance(payload, dict):
               stop('Invalid payload object.')
+          if lookup:
+              titles = payload.get('titles')
+              if set(payload) != {'titles'} or not isinstance(titles, list) or not 1 <= len(titles) <= 20:
+                  stop('Lookup requires 1 to 20 titles.')
+              results = {}
+              for title in titles:
+                  if not isinstance(title, str) or not title.strip() or len(title) > 200 or any(ord(c) < 32 for c in title):
+                      stop('Invalid lookup title.')
+                  results[title] = [{k: row[k] for k in FIELDS} for row in find(title)]
+              print('LOOKUP_RESULT: ' + json.dumps(results, ensure_ascii=False))
+              raise SystemExit(0)
           operation = payload.get('operation')
           expected = {'operation', 'release'} if operation == 'create' else {'operation', 'release', 'previous'}
           if operation not in ('create', 'update') or set(payload) != expected:
