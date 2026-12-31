@@ -259,9 +259,9 @@ jobs:
               if desired:
                   print('RESULT: already present (no change)')
                   raise SystemExit(0)
-              overlap = [r for r in rows if set(r.get('platform', '').split(',')) & set(release['platform'].split(','))]
+              overlap = [r for r in rows if r.get('title') == release['title'] and r.get('platform') == release['platform']]
               if overlap:
-                  stop('Existing same-title platform overlap; review and submit an explicit update.')
+                  stop('Existing exact title and platform combination; review and submit an explicit update.')
               method, path = 'POST', ''
           else:
               previous = validate(payload['previous'])
