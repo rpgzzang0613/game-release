@@ -1,0 +1,47 @@
+name: Dot release API connection
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    if: >-
+      github.actor_id == '26666942' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.user.id == 26666942 &&
+      github.event.issue.title == 'Dot API connection test'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify read-only administrator API
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$CF_ACCESS_CLIENT_ID" || -z "$CF_ACCESS_CLIENT_SECRET" ]]; then
+            echo 'Required repository secrets are missing.'
+            exit 1
+          fi
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          status="$(curl --silent --show-error --max-time 30 --output "$response" --write-out '%{http_code}' \
+            --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+            --header 'Accept: application/json' \
+            'https://game-release-admin.gtdg.workers.dev/api/releases?limit=1')"
+          printf 'API HTTP status: %s\n' "$status"
+          if [[ "$status" != '200' ]]; then
+            exit 1
+          fi
+          python3 - "$response" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding='utf-8') as f:
+              data = json.load(f)
+          if not isinstance(data, dict) or not isinstance(data.get('releases'), list):
+              raise SystemExit('Unexpected API response')
+          print('Cloudflare Access authentication and read-only API verified.')
+          PY
