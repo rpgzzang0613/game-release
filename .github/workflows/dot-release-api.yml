@@ -155,6 +155,138 @@ jobs:
           assert normalized('Adventure: II') == normalized('ADVENTURE II')
           assert normalized('Adventure 2') != normalized('Adventure 3')
 
+          def aliases(title):
+              text = unicodedata.normalize('NFKC', title)
+              variants = {normalized(text)}
+              suffix = re.search(r'\s*\(([^()]+)\)\s*
+              if actual == title:
+                  return 'exact'
+              a, b = normalized(actual), normalized(title)
+              if a and a == b:
+                  return 'normalized'
+              if aliases(actual) & aliases(title):
+                  return 'alias'
+              if min(len(a), len(b)) >= 6 and difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.86:
+                  return 'similar'
+              return None
+
+          all_rows = None
+
+          def load_rows():
+              global all_rows
+              if all_rows is not None:
+                  return all_rows
+              found = []
+              cursor = None
+              seen = set()
+              for _ in range(100):
+                  q = {'exclude_released': 'false', 'limit': '100'}
+                  if cursor:
+                      q['cursor'] = cursor
+                  b = request('GET', query=q)
+                  rows = b.get('releases')
+                  if not isinstance(rows, list):
+                      stop('Unexpected list response.')
+                  found.extend(rows)
+                  if not b.get('has_more'):
+                      all_rows = found
+                      return all_rows
+                  cursor = b.get('next_cursor')
+                  if not cursor or cursor in seen:
+                      stop('Invalid list cursor.')
+                  seen.add(cursor)
+              stop('Lookup exceeded page limit.')
+
+          def find(title, include_similar=False):
+              candidates = []
+              for row in load_rows():
+                  actual = row.get('title')
+                  if not isinstance(actual, str):
+                      continue
+                  kind = match_type(actual, title)
+                  if kind in ('exact', 'normalized') or (include_similar and kind in ('alias', 'similar')):
+                      candidates.append(dict(row, match_type=kind))
+              return candidates
+
+          if not os.environ.get('CF_ACCESS_CLIENT_ID') or not os.environ.get('CF_ACCESS_CLIENT_SECRET'):
+              stop('Missing repository credentials.')
+          with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
+              event = json.load(f)
+          issue = event.get('issue', {})
+          if issue.get('user', {}).get('id') != 26666942 or event.get('sender', {}).get('id') != 26666942:
+              stop('Unauthorized issue author.')
+          preview = issue.get('title') == 'Dot release preview'
+          lookup = issue.get('title') == 'Dot release lookup'
+          if not preview and not lookup and issue.get('title') != 'Dot release apply':
+              stop('Unexpected issue title.')
+          raw = issue.get('body', '')
+          if not isinstance(raw, str) or len(raw) > 8192:
+              stop('Invalid payload.')
+          try:
+              payload = json.loads(raw)
+          except ValueError:
+              stop('Issue body must be JSON.')
+          if not isinstance(payload, dict):
+              stop('Invalid payload object.')
+          if lookup:
+              titles = payload.get('titles')
+              if set(payload) != {'titles'} or not isinstance(titles, list) or not 1 <= len(titles) <= 20:
+                  stop('Lookup requires 1 to 20 titles.')
+              results = {}
+              for title in titles:
+                  if not isinstance(title, str) or not title.strip() or len(title) > 200 or any(ord(c) < 32 for c in title):
+                      stop('Invalid lookup title.')
+                  results[title] = [{k: row[k] for k in (*FIELDS, 'match_type')} for row in find(title, include_similar=True)]
+              print('LOOKUP_RESULT: ' + json.dumps(results, ensure_ascii=False))
+              raise SystemExit(0)
+          operation = payload.get('operation')
+          expected = {'operation', 'release'} if operation == 'create' else {'operation', 'release', 'previous'}
+          if operation not in ('create', 'update') or set(payload) != expected:
+              stop('Only create and update are permitted.')
+          release = validate(payload['release'])
+          rows = find(release['title'])
+          desired = [r for r in rows if exact(r, release)]
+          if operation == 'create':
+              if desired:
+                  print('RESULT: already present (no change)')
+                  raise SystemExit(0)
+              overlap = [r for r in rows if set(r.get('platform', '').split(',')) & set(release['platform'].split(','))]
+              if overlap:
+                  stop('Existing same-title platform overlap; review and submit an explicit update.')
+              method, path = 'POST', ''
+          else:
+              previous = validate(payload['previous'])
+              if previous['title'] != release['title'] or previous['platform'] != release['platform']:
+                  stop('Only date changes are supported for updates.')
+              if desired:
+                  print('RESULT: already present (no change)')
+                  raise SystemExit(0)
+              old = [r for r in rows if exact(r, previous)]
+              if len(old) != 1:
+                  stop('Previous approved value does not match exactly one record. Recheck and reapprove.')
+              record_id = old[0].get('id')
+              if type(record_id) is not int or record_id < 1:
+                  stop('Invalid record ID.')
+              method, path = 'PUT', '/' + str(record_id)
+          if preview:
+              print('RESULT: preview passed; no database change.')
+              raise SystemExit(0)
+          response = request(method, path, data=release)
+          row = response.get('release')
+          if not isinstance(row, dict) or not exact(row, release):
+              stop('Mutation response did not match approved payload. Verify state before retrying.')
+          print('RESULT: ' + ('created' if operation == 'create' else 'updated'))
+          print(json.dumps({k: row[k] for k in ('title', 'platform', 'release_date')}, ensure_ascii=False))
+          PY
+, text)
+              if suffix:
+                  variants.add(normalized(text[:suffix.start()]))
+                  variants.add(normalized(suffix.group(1)))
+              return {v for v in variants if v}
+
+          assert 'gta6' in aliases('Grand Theft Auto 6 (GTA6)')
+          assert 'grandtheftauto6' in aliases('Grand Theft Auto 6 (GTA6)')
+
           def match_type(actual, title):
               if actual == title:
                   return 'exact'
